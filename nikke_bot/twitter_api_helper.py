@@ -93,15 +93,20 @@ async def get_latest_tweet(username=USERNAME):
 # -------------------------------------
 # 새 트윗 여부 확인
 # -------------------------------------
-async def has_new_tweet(username=USERNAME):
+def mark_seen(tweet_id):
+    """전송에 성공한 트윗을 처리 완료로 기록한다."""
     global _last_seen
+    _last_seen = tweet_id
+
+
+async def has_new_tweet(username=USERNAME):
+    # 조회만으로는 처리 완료로 기록하지 않음 — 전송 성공 후 mark_seen() 호출
     tweet = await get_latest_tweet(username)
     if not tweet:
         return False, None
 
     if _last_seen != tweet["id"]:
-        _last_seen = tweet["id"]
-        print(f"[{datetime.now():%H:%M:%S}] 🆕 새 트윗 발견! ID={_last_seen}")
+        print(f"[{datetime.now():%H:%M:%S}] 🆕 새 트윗 발견! ID={tweet['id']}")
         return True, tweet
 
     print(f"[{datetime.now():%H:%M:%S}] 🔁 새 트윗 없음.")

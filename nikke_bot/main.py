@@ -5,7 +5,7 @@ from datetime import datetime
 import os
 from dotenv import load_dotenv
 
-from twitter_api_helper import has_new_tweet, RateLimitError, get_latest_tweet
+from twitter_api_helper import has_new_tweet, RateLimitError, get_latest_tweet, mark_seen
 from rss_fallback import get_latest_rss_tweet
 
 
@@ -56,6 +56,10 @@ _last_sent_id = None
 async def on_ready():
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] ✅ 로그인 완료: {bot.user}")
 
+    # 재접속 시 on_ready가 다시 호출되므로 루프가 이미 돌고 있으면 건너뜀
+    if check_tweets.is_running():
+        return
+
     # ✅ 첫 실행 시 즉시 트윗 확인
     await initial_tweet_check()
 
@@ -81,8 +85,9 @@ async def initial_tweet_check():
         return
 
     if has_new and tweet:
-        await send_tweet(tweet)
-        _last_sent_id = tweet["id"]
+        if await send_tweet(tweet):
+            _last_sent_id = tweet["id"]
+            mark_seen(tweet["id"])
     else:
         print("❌ 새 트윗 없음 — 대기 시작.")
 
@@ -111,8 +116,10 @@ async def check_tweets():
             print("⏩ 이미 전송된 트윗 — 패스")
             return
 
-        await send_tweet(tweet)
-        _last_sent_id = tweet["id"]
+        # 전송에 성공했을 때만 처리 완료로 기록 (실패 시 다음 루프에서 재시도)
+        if await send_tweet(tweet):
+            _last_sent_id = tweet["id"]
+            mark_seen(tweet["id"])
     else:
         print("❌ 새 트윗 없음.")
 
@@ -121,11 +128,23 @@ async def check_tweets():
 # 트윗 임베드 전송
 # -------------------------------------
 async def send_tweet(tweet):
+    """트윗을 채널로 전송한다. 전송에 성공하면 True, 실패하면 False."""
     channel = bot.get_channel(CHANNEL_ID)
     if not channel:
         print("❌ 채널을 찾을 수 없습니다.")
-        return
+        return False
 
+    try:
+        await _send_tweet_to(channel, tweet)
+    except discord.DiscordException as e:
+        print(f"❌ 트윗 전송 실패: {e}")
+        return False
+
+    print(f"[{datetime.now():%H:%M:%S}] ✅ 새 트윗 전송 완료: {tweet['url']}")
+    return True
+
+
+async def _send_tweet_to(channel, tweet):
     text = tweet["text"]
     highlighted = any(k in text for k in IMPORTANT_KEYWORDS)
 
@@ -150,7 +169,6 @@ async def send_tweet(tweet):
                 await channel.send(media_url)
 
     await channel.send(embed=embed)
-    print(f"[{datetime.now():%H:%M:%S}] ✅ 새 트윗 전송 완료: {tweet['url']}")
 
 
 # -------------------------------------
@@ -169,7 +187,9 @@ async def check(interaction: discord.Interaction):
         await interaction.followup.send("❌ 트윗을 가져올 수 없습니다.")
         return
 
-    await send_tweet(tweet)
+    if not await send_tweet(tweet):
+        await interaction.followup.send("❌ 트윗을 채널로 전송하지 못했습니다.")
+        return
     await interaction.followup.send("✅ 최신 트윗을 불러왔습니다.")
 
 
