@@ -126,6 +126,8 @@ class DeliveryTest(unittest.TestCase):
         main._last_sent_id = None
         main._pending.clear()
         main._sent_ids.clear()
+        main._init_lock = asyncio.Lock()
+        main._flush_lock = asyncio.Lock()
         helper._last_seen = None
         self.latest = dict(TWEET)
 
@@ -189,6 +191,66 @@ class DeliveryTest(unittest.TestCase):
         self.run_loop_once()                       # 조회는 실패해도 대기열은 재시도
         self.assertEqual(main._last_sent_id, "111")
         self.assertEqual(len(main.bot.channel.sent), 1)
+
+    def test_concurrent_on_ready_sends_once_and_keeps_failed(self):
+        # 재접속으로 on_ready 두 번이 루프 시작 전에 겹치는 경우
+        main.check_tweets._running = False
+        main.check_tweets.started = 0
+        ids = iter(["111", "222"])
+
+        async def latest(username=None):
+            i = next(ids, "222")
+            return {**TWEET, "id": i, "url": f"https://x.com/u/status/{i}"}
+
+        helper.get_latest_tweet = latest
+
+        class YieldingChannel(_Channel):
+            async def send(self, *a, **kw):
+                await asyncio.sleep(0)  # 전송 중 다른 코루틴에 양보
+                if "222" in kw.get("embed", _Embed()).kw.get("url", ""):
+                    raise _DiscordException("boom")
+                self.sent.append((a, kw))
+
+        main.bot.channel = YieldingChannel()
+
+        async def both():
+            await asyncio.gather(main.on_ready(), main.on_ready())
+
+        asyncio.run(both())
+        urls = [kw["embed"].kw["url"] for _, kw in main.bot.channel.sent]
+        self.assertEqual(urls, ["https://x.com/u/status/111"])
+        self.assertEqual(main.check_tweets.started, 1)
+
+        self.run_loop_once()                       # 222 전송 실패 → 대기열에 보존
+        self.assertEqual([t["id"] for t in main._pending], ["222"])
+        self.assertEqual(main._last_sent_id, "111")
+
+        # 222는 대기열에 남아 있다가 복구 후 한 번만 전송
+        main.bot.channel = _Channel()
+        self.run_loop_once()
+        self.run_loop_once()
+        urls = [kw["embed"].kw["url"] for _, kw in main.bot.channel.sent]
+        self.assertEqual(urls, ["https://x.com/u/status/222"])
+        self.assertEqual(main._last_sent_id, "222")
+
+    def test_concurrent_flush_is_serialized(self):
+        class YieldingChannel(_Channel):
+            async def send(self, *a, **kw):
+                await asyncio.sleep(0)
+                if "222" in kw["embed"].kw["url"]:
+                    raise _DiscordException("boom")
+                self.sent.append((a, kw))
+
+        main.bot.channel = YieldingChannel()
+        for i in ("111", "222"):
+            main._pending.append({**TWEET, "id": i, "url": f"https://x.com/u/status/{i}"})
+
+        async def both():
+            await asyncio.gather(main.flush_pending(), main.flush_pending())
+
+        asyncio.run(both())
+        self.assertEqual(len(main.bot.channel.sent), 1)
+        self.assertEqual([t["id"] for t in main._pending], ["222"])
 
     def test_on_ready_starts_loop_once(self):
         main.bot.channel = _Channel()

@@ -55,21 +55,25 @@ _last_sent_id = None
 _pending = []
 # 최근 전송 완료한 트윗 ID (중복 전송 방지용, 최근 것만 보관)
 _sent_ids = deque(maxlen=100)
+# 재접속으로 on_ready가 겹쳐도 초기화·대기열 전송이 동시에 돌지 않도록 직렬화
+_init_lock = asyncio.Lock()
+_flush_lock = asyncio.Lock()
 
 
 @bot.event
 async def on_ready():
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] ✅ 로그인 완료: {bot.user}")
 
-    # 재접속 시 on_ready가 다시 호출되므로 루프가 이미 돌고 있으면 건너뜀
-    if check_tweets.is_running():
-        return
+    # 재접속 시 on_ready가 다시(동시에) 호출될 수 있으므로 잠금 안에서 한 번만 시작
+    async with _init_lock:
+        if check_tweets.is_running():
+            return
 
-    # ✅ 첫 실행 시 즉시 트윗 확인
-    await initial_tweet_check()
+        # ✅ 첫 실행 시 즉시 트윗 확인
+        await initial_tweet_check()
 
-    # ✅ 주기적 루프 시작 (1분마다)
-    check_tweets.start()
+        # ✅ 주기적 루프 시작 (1분마다)
+        check_tweets.start()
 
 
 # -------------------------------------
@@ -87,15 +91,16 @@ def queue_tweet(tweet):
 async def flush_pending():
     """대기열을 오래된 순서대로 전송. 실패하면 멈추고 남은 항목은 다음 루프에서 재시도."""
     global _last_sent_id
-    while _pending:
-        tweet = _pending[0]
-        if not await send_tweet(tweet):
-            print(f"⏸️ 전송 실패 — 대기 중 {len(_pending)}건은 다음에 재시도")
-            return
-        _pending.pop(0)
-        _sent_ids.append(tweet["id"])
-        _last_sent_id = tweet["id"]
-        mark_seen(tweet["id"])
+    async with _flush_lock:
+        while _pending:
+            tweet = _pending[0]
+            if not await send_tweet(tweet):
+                print(f"⏸️ 전송 실패 — 대기 중 {len(_pending)}건은 다음에 재시도")
+                return
+            _pending.pop(0)
+            _sent_ids.append(tweet["id"])
+            _last_sent_id = tweet["id"]
+            mark_seen(tweet["id"])
 
 
 async def fetch_new_tweet():
