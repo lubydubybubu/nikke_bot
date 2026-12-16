@@ -1,11 +1,12 @@
 import asyncio
+from collections import deque
 import discord
 from discord.ext import commands, tasks
 from datetime import datetime
 import os
 from dotenv import load_dotenv
 
-from twitter_api_helper import has_new_tweet, RateLimitError, get_latest_tweet
+from twitter_api_helper import has_new_tweet, RateLimitError, get_latest_tweet, mark_seen
 from rss_fallback import get_latest_rss_tweet
 
 
@@ -50,52 +51,60 @@ RSS_FALLBACK_URL = os.getenv("RSS_FALLBACK_URL")
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="/", intents=intents)
 _last_sent_id = None
+# 전송 대기열: 발견했지만 아직 전송에 성공하지 못한 트윗 (오래된 것부터)
+_pending = []
+# 최근 전송 완료한 트윗 ID (중복 전송 방지용, 최근 것만 보관)
+_sent_ids = deque(maxlen=100)
+# 재접속으로 on_ready가 겹쳐도 초기화·대기열 전송이 동시에 돌지 않도록 직렬화
+_init_lock = asyncio.Lock()
+_flush_lock = asyncio.Lock()
 
 
 @bot.event
 async def on_ready():
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] ✅ 로그인 완료: {bot.user}")
 
-    # ✅ 첫 실행 시 즉시 트윗 확인
-    await initial_tweet_check()
+    # 재접속 시 on_ready가 다시(동시에) 호출될 수 있으므로 잠금 안에서 한 번만 시작
+    async with _init_lock:
+        if check_tweets.is_running():
+            return
 
-    # ✅ 주기적 루프 시작 (1분마다)
-    check_tweets.start()
+        # ✅ 첫 실행 시 즉시 트윗 확인
+        await initial_tweet_check()
+
+        # ✅ 주기적 루프 시작 (1분마다)
+        check_tweets.start()
 
 
 # -------------------------------------
-# 최초 1회 즉시 확인용 함수
+# 전송 대기열
 # -------------------------------------
-async def initial_tweet_check():
-    global _last_sent_id
-    print(f"[{datetime.now():%H:%M:%S}] 🚀 첫 실행 — 최신 트윗 확인 중...")
-
-    try:
-        has_new, tweet = await has_new_tweet(USERNAME)
-    except RateLimitError:
-        print("⚠️ Twitter API 제한 도달 → RSS 피드로 전환")
-        tweet = await get_latest_rss_tweet()
-        has_new = tweet and tweet.get("id") != _last_sent_id
-    except Exception as e:
-        print(f"❌ 오류 발생: {e}")
+def queue_tweet(tweet):
+    """새 트윗을 대기열에 추가. 이미 전송했거나 대기 중이면 무시."""
+    tweet_id = tweet["id"]
+    if tweet_id in _sent_ids or any(t["id"] == tweet_id for t in _pending):
+        print("⏩ 이미 전송(대기)된 트윗 — 패스")
         return
-
-    if has_new and tweet:
-        await send_tweet(tweet)
-        _last_sent_id = tweet["id"]
-    else:
-        print("❌ 새 트윗 없음 — 대기 시작.")
+    _pending.append(tweet)
 
 
-# -------------------------------------
-# 트윗 자동 확인 루프 (1분마다)
-# -------------------------------------
-@tasks.loop(seconds=60)
-async def check_tweets():
+async def flush_pending():
+    """대기열을 오래된 순서대로 전송. 실패하면 멈추고 남은 항목은 다음 루프에서 재시도."""
     global _last_sent_id
+    async with _flush_lock:
+        while _pending:
+            tweet = _pending[0]
+            if not await send_tweet(tweet):
+                print(f"⏸️ 전송 실패 — 대기 중 {len(_pending)}건은 다음에 재시도")
+                return
+            _pending.pop(0)
+            _sent_ids.append(tweet["id"])
+            _last_sent_id = tweet["id"]
+            mark_seen(tweet["id"])
 
-    print(f"[{datetime.now():%H:%M:%S}] 🔄 새 트윗 확인 중...")
 
+async def fetch_new_tweet():
+    """새 트윗이 있으면 반환, 없거나 조회 실패 시 None."""
     try:
         has_new, tweet = await has_new_tweet(USERNAME)
     except RateLimitError:
@@ -104,28 +113,58 @@ async def check_tweets():
         has_new = tweet and tweet.get("id") != _last_sent_id
     except Exception as e:
         print(f"⚠️ 오류 발생: {e}")
-        return
+        return None
+    return tweet if has_new and tweet else None
 
-    if has_new and tweet:
-        if tweet["id"] == _last_sent_id:
-            print("⏩ 이미 전송된 트윗 — 패스")
-            return
 
-        await send_tweet(tweet)
-        _last_sent_id = tweet["id"]
-    else:
+# -------------------------------------
+# 최초 1회 즉시 확인용 함수
+# -------------------------------------
+async def initial_tweet_check():
+    print(f"[{datetime.now():%H:%M:%S}] 🚀 첫 실행 — 최신 트윗 확인 중...")
+    await check_once()
+
+
+# -------------------------------------
+# 트윗 자동 확인 루프 (1분마다)
+# -------------------------------------
+@tasks.loop(seconds=60)
+async def check_tweets():
+    print(f"[{datetime.now():%H:%M:%S}] 🔄 새 트윗 확인 중...")
+    await check_once()
+
+
+async def check_once():
+    tweet = await fetch_new_tweet()
+    if tweet:
+        queue_tweet(tweet)
+    elif not _pending:
         print("❌ 새 트윗 없음.")
+    # 조회 실패해도 이전에 실패한 항목은 재시도
+    await flush_pending()
 
 
 # -------------------------------------
 # 트윗 임베드 전송
 # -------------------------------------
 async def send_tweet(tweet):
+    """트윗을 채널로 전송한다. 전송에 성공하면 True, 실패하면 False."""
     channel = bot.get_channel(CHANNEL_ID)
     if not channel:
         print("❌ 채널을 찾을 수 없습니다.")
-        return
+        return False
 
+    try:
+        await _send_tweet_to(channel, tweet)
+    except discord.DiscordException as e:
+        print(f"❌ 트윗 전송 실패: {e}")
+        return False
+
+    print(f"[{datetime.now():%H:%M:%S}] ✅ 새 트윗 전송 완료: {tweet['url']}")
+    return True
+
+
+async def _send_tweet_to(channel, tweet):
     text = tweet["text"]
     highlighted = any(k in text for k in IMPORTANT_KEYWORDS)
 
@@ -150,7 +189,6 @@ async def send_tweet(tweet):
                 await channel.send(media_url)
 
     await channel.send(embed=embed)
-    print(f"[{datetime.now():%H:%M:%S}] ✅ 새 트윗 전송 완료: {tweet['url']}")
 
 
 # -------------------------------------
@@ -169,7 +207,9 @@ async def check(interaction: discord.Interaction):
         await interaction.followup.send("❌ 트윗을 가져올 수 없습니다.")
         return
 
-    await send_tweet(tweet)
+    if not await send_tweet(tweet):
+        await interaction.followup.send("❌ 트윗을 채널로 전송하지 못했습니다.")
+        return
     await interaction.followup.send("✅ 최신 트윗을 불러왔습니다.")
 
 
