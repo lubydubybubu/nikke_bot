@@ -124,10 +124,13 @@ class _Channel:
 class DeliveryTest(unittest.TestCase):
     def setUp(self):
         main._last_sent_id = None
+        main._pending.clear()
+        main._sent_ids.clear()
         helper._last_seen = None
+        self.latest = dict(TWEET)
 
         async def fake_latest(username=None):
-            return dict(TWEET)
+            return dict(self.latest)
 
         helper.get_latest_tweet = fake_latest
 
@@ -157,6 +160,34 @@ class DeliveryTest(unittest.TestCase):
         main.bot.channel = _Channel()
         self.run_loop_once()
         self.run_loop_once()
+        self.assertEqual(len(main.bot.channel.sent), 1)
+
+    def test_failed_tweet_is_sent_before_newer_one(self):
+        main.bot.channel = None
+        self.run_loop_once()                       # 111 전송 실패
+        self.assertIsNone(main._last_sent_id)
+
+        main.bot.channel = _Channel()
+        self.latest = {**TWEET, "id": "222", "url": "https://x.com/u/status/222"}
+        self.run_loop_once()                       # 새 트윗 222 도착
+        urls = [kw["embed"].kw["url"] for _, kw in main.bot.channel.sent]
+        self.assertEqual(urls, ["https://x.com/u/status/111", "https://x.com/u/status/222"])
+        self.assertEqual(main._last_sent_id, "222")
+
+        self.run_loop_once()                       # 중복 전송 없음
+        self.assertEqual(len(main.bot.channel.sent), 2)
+
+    def test_pending_is_retried_when_fetch_fails(self):
+        main.bot.channel = None
+        self.run_loop_once()                       # 111 전송 실패
+
+        async def broken(username=None):
+            raise RuntimeError("api down")
+
+        helper.get_latest_tweet = broken
+        main.bot.channel = _Channel()
+        self.run_loop_once()                       # 조회는 실패해도 대기열은 재시도
+        self.assertEqual(main._last_sent_id, "111")
         self.assertEqual(len(main.bot.channel.sent), 1)
 
     def test_on_ready_starts_loop_once(self):
